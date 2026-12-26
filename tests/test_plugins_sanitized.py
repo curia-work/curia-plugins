@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def load_ttadk_pool_module():
-    path = ROOT / "plugins" / "ttadk" / "bin" / "ttadk-pool"
+    path = ROOT / "plugins" / "bytedance" / "ttadk" / "bin" / "ttadk-pool"
     loader = importlib.machinery.SourceFileLoader("ttadk_pool_mod", str(path))
     spec = importlib.util.spec_from_loader(loader.name, loader)
     mod = importlib.util.module_from_spec(spec)
@@ -22,8 +22,8 @@ def load_ttadk_pool_module():
 class TestPluginsSanitized(unittest.TestCase):
     def test_all_python_files_compile(self):
         targets = [
-            ROOT / "plugins" / "ttadk" / "bin" / "ttadk-pool",
-            ROOT / "plugins" / "ttadk" / "plugin.py",
+            ROOT / "plugins" / "bytedance" / "ttadk" / "bin" / "ttadk-pool",
+            ROOT / "plugins" / "bytedance" / "ttadk" / "plugin.py",
             ROOT / "plugins" / "telegram" / "plugin.py",
             ROOT / "plugins" / "calendar" / "plugin.py",
         ]
@@ -74,7 +74,8 @@ class TestPluginsSanitized(unittest.TestCase):
             self.assertEqual(info["email"], "user@example.com")
 
     def test_ttadk_plugin_registers_commands(self):
-        path = ROOT / "plugins" / "ttadk" / "plugin.py"
+        self.assertFalse((ROOT / "plugins" / "ttadk").exists())
+        path = ROOT / "plugins" / "bytedance" / "ttadk" / "plugin.py"
         spec = importlib.util.spec_from_file_location("ttadk_plugin", str(path))
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)

@@ -6,11 +6,18 @@ Plugins extend Curia without adding runtime overhead or third-party coupling to 
 
 ## Available Plugins
 
+### General Plugins
+
 | Plugin | Path | Description |
 |---|---|---|
-| **ttadk** | [`plugins/ttadk`](plugins/ttadk) | `ttadk` agent adapter + `ttadk-pool` multi-account manager and local failover proxy (all upstream endpoints & keys configured via env/config). |
 | **telegram** | [`plugins/telegram`](plugins/telegram) | One-way Telegram Bot delivery (`send`, `check`, `chats`) with strict credential denylist and single-open anti-TOCTOU file checks. |
-| **calendar** | [`plugins/calendar`](plugins/calendar) | Pluggable calendar integration (`ics` / `lark` / `command` backends) for daily briefings, conflict hints, and automatic OOO reminder deferral. |
+| **calendar** | [`plugins/calendar`](plugins/calendar) | Pluggable multi-calendar integration (`google` / `ics` / `lark` / `command` backends) supporting multiple Google accounts & calendar IDs, aggregated daily briefings, conflict hints, and automatic OOO reminder deferral. |
+
+### Organization-Specific Plugins
+
+| Plugin | Path | Scope | Description |
+|---|---|---|---|
+| **ttadk** | [`plugins/bytedance/ttadk`](plugins/bytedance/ttadk) | ByteDance | ByteDance-specific `ttadk` agent adapter + `ttadk-pool` multi-account manager and local failover proxy (all upstream endpoints & keys configured via env/config). |
 
 ## Quick Install
 
@@ -21,9 +28,10 @@ git clone https://github.com/curia-work/curia-plugins.git ~/.local/share/curia-p
 mkdir -p ~/.curia/plugins
 
 # Enable the plugins you need:
-ln -s ~/.local/share/curia-plugins/plugins/telegram ~/.curia/plugins/telegram
-ln -s ~/.local/share/curia-plugins/plugins/calendar ~/.curia/plugins/calendar
-ln -s ~/.local/share/curia-plugins/plugins/ttadk    ~/.curia/plugins/ttadk
+ln -s ~/.local/share/curia-plugins/plugins/telegram        ~/.curia/plugins/telegram
+ln -s ~/.local/share/curia-plugins/plugins/calendar        ~/.curia/plugins/calendar
+# ByteDance-specific plugin (optional):
+ln -s ~/.local/share/curia-plugins/plugins/bytedance/ttadk ~/.curia/plugins/ttadk
 
 # Verify loaded plugins and restart Curia
 curia plugin

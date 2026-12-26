@@ -1,4 +1,6 @@
-# plugins/ttadk
+# plugins/bytedance/ttadk
+
+> **Scope: ByteDance-specific plugin.** This plugin targets ByteDance's internal `ttadk` CLI and is kept under `plugins/bytedance/` separately from general-purpose plugins (`plugins/calendar`, `plugins/telegram`). All endpoints and credentials remain externally configured with zero private domains or secrets in this repository.
 
 External `ttadk` agent adapter and local multi-account failover proxy (`ttadk-pool`) for **Curia**.
 
@@ -14,13 +16,13 @@ External `ttadk` agent adapter and local multi-account failover proxy (`ttadk-po
 
 ```bash
 mkdir -p ~/.curia/plugins
-ln -s /path/to/curia-plugins/plugins/ttadk ~/.curia/plugins/ttadk
+ln -s /path/to/curia-plugins/plugins/bytedance/ttadk ~/.curia/plugins/ttadk
 ```
 
 2. Optionally symlink `ttadk-pool` onto your `PATH`:
 
 ```bash
-ln -sf /path/to/curia-plugins/plugins/ttadk/bin/ttadk-pool ~/.local/bin/ttadk-pool
+ln -sf /path/to/curia-plugins/plugins/bytedance/ttadk/bin/ttadk-pool ~/.local/bin/ttadk-pool
 ```
 
 ## Configuration (Environment Variables)
