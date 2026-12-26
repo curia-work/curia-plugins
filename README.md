@@ -10,6 +10,7 @@ Plugins extend Curia without adding runtime overhead or third-party coupling to 
 
 | Plugin | Path | Description |
 |---|---|---|
+| **host-load** | [`plugins/host-load`](plugins/host-load) | **Starter plugin (`curia.plugin.stdio.v1`)** — zero-dependency POSIX `sh` + `ssh` plugin that probes remote host load, CPU, memory, root disk, and uptime concurrently (`check`, `list`, `--json`). Great 5-minute template for writing new Curia plugins. |
 | **telegram** | [`plugins/telegram`](plugins/telegram) | One-way Telegram Bot delivery (`send`, `check`, `chats`) with strict credential denylist and single-open anti-TOCTOU file checks. |
 | **calendar** | [`plugins/calendar`](plugins/calendar) | Pluggable multi-calendar integration (`google` / `ics` / `lark` / `command` backends) supporting multiple Google accounts & calendar IDs, aggregated daily briefings, conflict hints, and automatic OOO reminder deferral. |
 
@@ -21,7 +22,15 @@ Plugins extend Curia without adding runtime overhead or third-party coupling to 
 
 ## Quick Install
 
-Clone this repository and symlink only the plugins you want into `~/.curia/plugins/`:
+Install a `curia.plugin.stdio.v1` plugin directly with `curia plugin install`:
+
+```bash
+curia plugin install curia-work/curia-plugins/plugins/host-load
+curia plugin list
+curia plugin host-load
+```
+
+Or clone this repository and install/link only the plugins you want into `~/.curia/plugins/`:
 
 ```bash
 git clone https://github.com/curia-work/curia-plugins.git ~/.local/share/curia-plugins

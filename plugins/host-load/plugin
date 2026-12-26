@@ -1,0 +1,710 @@
+#!/bin/sh
+# host-load — Minimal Curia plugin (curia.plugin.stdio.v1)
+# Probes remote host load, CPU, memory, disk, and uptime concurrently over SSH.
+# Zero external dependencies: pure POSIX sh + awk + ssh.
+
+set -eu
+
+PLUGIN_NAME="host-load"
+PLUGIN_VERSION="1.0.0"
+PROTOCOL_ID="curia.plugin.stdio.v1"
+SSH_BIN="${CURIA_HOST_LOAD_SSH_BIN:-ssh}"
+DEFAULT_TIMEOUT=4
+
+# ---------------------------------------------------------------------------
+# JSON helpers (pure POSIX awk — no jq or python required)
+# ---------------------------------------------------------------------------
+
+json_escape() {
+    awk '
+    BEGIN { RS = "\0"; ORS = "" }
+    {
+        s = $0
+        gsub(/\\/, "\\\\", s)
+        gsub(/"/, "\\\"", s)
+        gsub(/\t/, "\\t", s)
+        gsub(/\r/, "\\r", s)
+        gsub(/\n/, "\\n", s)
+        printf "%s", s
+    }'
+}
+
+json_escape_str() {
+    printf '%s' "$1" | json_escape
+}
+
+# Shared POSIX awk JSON parser snippet: parses a JSON document into flat
+# dot-paths (e.g. "hosts.dev-box.target", "params.argv.0") in array `J[]`.
+AWK_JSON_LIB='
+function j_ws() {
+    while (j_pos <= j_len) {
+        c = substr(j_src, j_pos, 1)
+        if (c == " " || c == "\t" || c == "\n" || c == "\r") j_pos++
+        else break
+    }
+}
+function j_str(    out, c, esc) {
+    if (substr(j_src, j_pos, 1) != "\"") return ""
+    j_pos++
+    out = ""
+    while (j_pos <= j_len) {
+        c = substr(j_src, j_pos, 1)
+        j_pos++
+        if (c == "\"") return out
+        if (c == "\\") {
+            esc = substr(j_src, j_pos, 1)
+            j_pos++
+            if (esc == "\"") out = out "\""
+            else if (esc == "\\") out = out "\\"
+            else if (esc == "/") out = out "/"
+            else if (esc == "b") out = out "\b"
+            else if (esc == "f") out = out "\f"
+            else if (esc == "n") out = out "\n"
+            else if (esc == "r") out = out "\r"
+            else if (esc == "t") out = out "\t"
+            else if (esc == "u") {
+                j_pos += 4
+            } else {
+                out = out esc
+            }
+        } else {
+            out = out c
+        }
+    }
+    return out
+}
+function j_val(path,    c, k, idx, start, subp) {
+    j_ws()
+    if (j_pos > j_len) return
+    c = substr(j_src, j_pos, 1)
+    if (c == "\"") {
+        J[path] = j_str()
+        JT[path] = "s"
+    } else if (c == "{") {
+        j_pos++
+        JT[path] = "o"
+        j_ws()
+        if (substr(j_src, j_pos, 1) == "}") { j_pos++; return }
+        while (j_pos <= j_len) {
+            j_ws()
+            k = j_str()
+            j_ws()
+            if (substr(j_src, j_pos, 1) == ":") j_pos++
+            subp = (path == "" ? k : path SUBSEP k)
+            JK[path] = (JK[path] == "" ? k : JK[path] SUBSEP k)
+            j_val(subp)
+            j_ws()
+            c = substr(j_src, j_pos, 1)
+            if (c == ",") { j_pos++; continue }
+            if (c == "}") { j_pos++; break }
+            break
+        }
+    } else if (c == "[") {
+        j_pos++
+        JT[path] = "a"
+        idx = 0
+        j_ws()
+        if (substr(j_src, j_pos, 1) == "]") { j_pos++; JLEN[path] = 0; return }
+        while (j_pos <= j_len) {
+            subp = path SUBSEP idx
+            j_val(subp)
+            idx++
+            j_ws()
+            c = substr(j_src, j_pos, 1)
+            if (c == ",") { j_pos++; continue }
+            if (c == "]") { j_pos++; break }
+            break
+        }
+        JLEN[path] = idx
+    } else {
+        start = j_pos
+        while (j_pos <= j_len) {
+            c = substr(j_src, j_pos, 1)
+            if (c == "," || c == "}" || c == "]" || c == " " || c == "\t" || c == "\n" || c == "\r") break
+            j_pos++
+        }
+        J[path] = substr(j_src, start, j_pos - start)
+        JT[path] = "p"
+    }
+}
+function j_parse(text) {
+    j_src = text
+    j_len = length(j_src)
+    j_pos = 1
+    j_val("")
+}
+'
+
+# Parse $CURIA_HOME/config.json -> lines of "alias<TAB>target<TAB>port<TAB>identity_file"
+read_configured_hosts() {
+    cfg_file="${CURIA_HOME:-$HOME/.curia}/config.json"
+    [ -r "$cfg_file" ] || return 0
+    awk "$AWK_JSON_LIB"'
+    BEGIN { RS = "\0" }
+    {
+        j_parse($0)
+        if (JT["hosts"] != "o") exit 0
+        n = split(JK["hosts"], keys, SUBSEP)
+        # Insertion sort aliases for deterministic output
+        for (i = 2; i <= n; i++) {
+            tmp = keys[i]
+            j = i - 1
+            while (j >= 1 && keys[j] > tmp) {
+                keys[j + 1] = keys[j]
+                j--
+            }
+            keys[j + 1] = tmp
+        }
+        for (i = 1; i <= n; i++) {
+            alias = keys[i]
+            if (alias == "") continue
+            base = "hosts" SUBSEP alias
+            target = ""; port = ""; idf = ""
+            if (JT[base] == "s") {
+                target = J[base]
+            } else if (JT[base] == "o") {
+                if ((base SUBSEP "target") in J) target = J[base SUBSEP "target"]
+                else if ((base SUBSEP "host") in J) target = J[base SUBSEP "host"]
+                else if ((base SUBSEP "ssh_target") in J) target = J[base SUBSEP "ssh_target"]
+                if ((base SUBSEP "port") in J) port = J[base SUBSEP "port"]
+                if ((base SUBSEP "identity_file") in J) idf = J[base SUBSEP "identity_file"]
+                else if ((base SUBSEP "key") in J) idf = J[base SUBSEP "key"]
+            }
+            if (target == "") target = alias
+            gsub(/[\t\r\n]/, "", alias)
+            gsub(/[\t\r\n]/, "", target)
+            gsub(/[\t\r\n]/, "", port)
+            gsub(/[\t\r\n]/, "", idf)
+            if (port == "" || port == "null" || port == "0") port = "-"
+            if (idf == "" || idf == "null") idf = "-"
+            printf "%s\t%s\t%s\t%s\n", alias, target, port, idf
+        }
+    }' "$cfg_file"
+}
+
+# ---------------------------------------------------------------------------
+# Remote SSH probe (zero remote dependencies, Linux + macOS/BSD)
+# ---------------------------------------------------------------------------
+
+# Remote one-liner prints 10 tab-separated fields:
+#   load1 load5 load15 cpus cpu_pct mem_used_mb mem_total_mb disk_used_kb disk_total_kb uptime_sec
+REMOTE_PROBE_CMD='
+if [ -r /proc/loadavg ]; then
+  read l1 l5 l15 _ < /proc/loadavg
+else
+  set -- $(sysctl -n vm.loadavg 2>/dev/null | tr -d "{}")
+  l1=${1:-0}; l5=${2:-0}; l15=${3:-0}
+fi
+cpus=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 1)
+cpu_pct="-"
+if [ -r /proc/stat ]; then
+  read _ u1 n1 s1 i1 w1 q1 sq1 st1 _ < /proc/stat
+  if sleep 0.2 2>/dev/null; then
+    read _ u2 n2 s2 i2 w2 q2 sq2 st2 _ < /proc/stat
+    cpu_pct=$(awk -v u1="$u1" -v n1="$n1" -v s1="$s1" -v i1="$i1" -v w1="${w1:-0}" -v q1="${q1:-0}" -v sq1="${sq1:-0}" -v st1="${st1:-0}" \
+                  -v u2="$u2" -v n2="$n2" -v s2="$s2" -v i2="$i2" -v w2="${w2:-0}" -v q2="${q2:-0}" -v sq2="${sq2:-0}" -v st2="${st2:-0}" \
+      "BEGIN {
+        idle1 = i1 + w1; idle2 = i2 + w2;
+        tot1 = u1+n1+s1+idle1+q1+sq1+st1;
+        tot2 = u2+n2+s2+idle2+q2+sq2+st2;
+        dt = tot2 - tot1; di = idle2 - idle1;
+        if (dt > 0) printf \"%.1f\", (dt - di) * 100.0 / dt; else print \"-\";
+      }")
+  fi
+fi
+mem_u=0; mem_t=0
+if [ -r /proc/meminfo ]; then
+  set -- $(awk "/^MemTotal:/{t=\$2} /^MemAvailable:/{a=\$2;ha=1} /^MemFree:/{f=\$2} /^Buffers:/{b=\$2} /^Cached:/{c=\$2} END{avail=ha?a:(f+b+c); used=t-avail; if(used<0)used=0; printf \"%d %d\", int(used/1024), int(t/1024)}" /proc/meminfo)
+  mem_u=${1:-0}; mem_t=${2:-0}
+elif command -v sysctl >/dev/null 2>&1 && command -v vm_stat >/dev/null 2>&1; then
+  mem_t=$(sysctl -n hw.memsize 2>/dev/null | awk "{printf \"%d\", int(\$1/1048576)}")
+  mem_u=$(vm_stat 2>/dev/null | awk "/page size of/{ps=\$8} /Pages active:/{a=\$3} /Pages wired/{w=\$4} END{gsub(/\./,\"\",a); gsub(/\./,\"\",w); if(ps>0) printf \"%d\", int((a+w)*ps/1048576); else print 0}")
+fi
+set -- $(df -kP / 2>/dev/null | awk "NR==2{print \$3, \$2}")
+disk_u=${1:-0}; disk_t=${2:-0}
+up_s=0
+if [ -r /proc/uptime ]; then
+  up_s=$(awk "{printf \"%d\", int(\$1)}" /proc/uptime)
+elif command -v sysctl >/dev/null 2>&1; then
+  boot=$(sysctl -n kern.boottime 2>/dev/null | sed -n "s/.*sec = \([0-9]*\).*/\1/p")
+  now=$(date +%s 2>/dev/null || echo 0)
+  if [ -n "$boot" ] && [ "$now" -gt "$boot" ] 2>/dev/null; then up_s=$((now - boot)); fi
+fi
+printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" "$l1" "$l5" "$l15" "$cpus" "$cpu_pct" "$mem_u" "$mem_t" "$disk_u" "$disk_t" "$up_s"
+'
+
+validate_target() {
+    t="$1"
+    case "$t" in
+        ""|-*|*" "*|*"	"*) return 1 ;;
+    esac
+    return 0
+}
+
+expand_tilde() {
+    p="$1"
+    case "$p" in
+        "~/"*) printf '%s/%s' "$HOME" "${p#"~/"}" ;;
+        "~")   printf '%s' "$HOME" ;;
+        *)     printf '%s' "$p" ;;
+    esac
+}
+
+probe_one_host() {
+    out_file="$1"
+    alias="$2"
+    target="$3"
+    port="$4"
+    idf="$5"
+    timeout="$6"
+
+    if ! validate_target "$target"; then
+        printf '%s\t%s\tOFFLINE\tinvalid ssh target\n' "$alias" "$target" > "$out_file"
+        return 0
+    fi
+
+    set -- "$SSH_BIN" -n \
+        -o BatchMode=yes \
+        -o "ConnectTimeout=$timeout" \
+        -o ConnectionAttempts=1 \
+        -o ServerAliveInterval=3 \
+        -o ServerAliveCountMax=2
+
+    if [ -n "$port" ] && [ "$port" != "-" ]; then
+        set -- "$@" -p "$port"
+    fi
+    if [ -n "$idf" ] && [ "$idf" != "-" ]; then
+        idf_exp=$(expand_tilde "$idf")
+        set -- "$@" -i "$idf_exp"
+    fi
+
+    err_file="${out_file}.err"
+    if raw_out=$("$@" -- "$target" "$REMOTE_PROBE_CMD" 2>"$err_file"); then
+        line=$(printf '%s\n' "$raw_out" | tail -n 1)
+        fields=$(printf '%s' "$line" | awk -F '\t' '{print NF}')
+        if [ "$fields" = "10" ]; then
+            printf '%s\t%s\tONLINE\t%s\n' "$alias" "$target" "$line" > "$out_file"
+        else
+            printf '%s\t%s\tOFFLINE\tunexpected probe output\n' "$alias" "$target" > "$out_file"
+        fi
+    else
+        err_msg=$(tr '\r\n' '  ' < "$err_file" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | cut -c1-120)
+        [ -n "$err_msg" ] || err_msg="connection failed"
+        printf '%s\t%s\tOFFLINE\t%s\n' "$alias" "$target" "$err_msg" > "$out_file"
+    fi
+    rm -f "$err_file"
+}
+
+# ---------------------------------------------------------------------------
+# Formatting (aligned table & JSON)
+# ---------------------------------------------------------------------------
+
+render_results_table() {
+    use_color="$1"
+    awk -F '\t' -v use_color="$use_color" '
+    function fmt_uptime(sec,    d, h, m) {
+        if (sec <= 0) return "-"
+        d = int(sec / 86400)
+        h = int((sec % 86400) / 3600)
+        m = int((sec % 3600) / 60)
+        if (d > 0) return sprintf("%dd %dh", d, h)
+        if (h > 0) return sprintf("%dh %dm", h, m)
+        return sprintf("%dm", m)
+    }
+    function fmt_gib(mb) {
+        if (mb >= 1024) return sprintf("%.1fG", mb / 1024.0)
+        return sprintf("%dM", mb)
+    }
+    function fmt_disk_gib(kb) {
+        if (kb >= 1048576) return sprintf("%.0fG", kb / 1048576.0)
+        return sprintf("%.0fM", kb / 1024.0)
+    }
+    BEGIN {
+        if (use_color == "1") {
+            C_RESET = "\033[0m"; C_BOLD = "\033[1m"; C_DIM = "\033[2m"
+            C_GREEN = "\033[32m"; C_YELLOW = "\033[33m"; C_RED = "\033[31m"
+        } else {
+            C_RESET = ""; C_BOLD = ""; C_DIM = ""
+            C_GREEN = ""; C_YELLOW = ""; C_RED = ""
+        }
+        printf "%s%-14s %-8s %-17s %-12s %-18s %-16s %-9s%s\n", \
+            C_BOLD, "HOST", "STATUS", "LOAD (1/5/15m)", "CPU", "MEMORY", "DISK (/)", "UPTIME", C_RESET
+        printf "%s----------------------------------------------------------------------------------------------------%s\n", C_DIM, C_RESET
+        online = 0; offline = 0
+    }
+    {
+        host = $1; target = $2; st = $3
+        if (st != "ONLINE") {
+            offline++
+            err = $4
+            printf "%-14s %s%-8s%s %s%s%s\n", host, C_RED, "OFFLINE", C_RESET, C_DIM, err, C_RESET
+            next
+        }
+        online++
+        l1 = $4; l5 = $5; l15 = $6
+        cpus = ($7 + 0 > 0) ? ($7 + 0) : 1
+        cpu_pct = $8
+        mem_u = $9 + 0; mem_t = $10 + 0
+        disk_u = $11 + 0; disk_t = $12 + 0
+        up_s = $13 + 0
+
+        load_str = sprintf("%.2f %.2f %.2f", l1 + 0, l5 + 0, l15 + 0)
+        load_ratio = (l1 + 0) / cpus
+        load_col = ""
+        if (load_ratio >= 1.0) load_col = C_RED
+        else if (load_ratio >= 0.7) load_col = C_YELLOW
+
+        if (cpu_pct != "-") {
+            cpu_str = sprintf("%dc %s%%", cpus, cpu_pct)
+            cpu_col = ((cpu_pct + 0) >= 85) ? C_RED : (((cpu_pct + 0) >= 65) ? C_YELLOW : "")
+        } else {
+            cpu_str = sprintf("%dc (%.0f%%)", cpus, load_ratio * 100)
+            cpu_col = load_col
+        }
+
+        if (mem_t > 0) {
+            mem_pct = mem_u * 100.0 / mem_t
+            mem_str = sprintf("%s/%s (%.0f%%)", fmt_gib(mem_u), fmt_gib(mem_t), mem_pct)
+            mem_col = (mem_pct >= 90) ? C_RED : ((mem_pct >= 75) ? C_YELLOW : "")
+        } else {
+            mem_str = "-"; mem_col = ""
+        }
+
+        if (disk_t > 0) {
+            disk_pct = disk_u * 100.0 / disk_t
+            disk_str = sprintf("%s/%s (%.0f%%)", fmt_disk_gib(disk_u), fmt_disk_gib(disk_t), disk_pct)
+            disk_col = (disk_pct >= 90) ? C_RED : ((disk_pct >= 80) ? C_YELLOW : "")
+        } else {
+            disk_str = "-"; disk_col = ""
+        }
+
+        up_str = fmt_uptime(up_s)
+        printf "%-14s %s%-8s%s %s%-17s%s %s%-12s%s %s%-18s%s %s%-16s%s %-9s\n", \
+            host, \
+            C_GREEN, "ONLINE", C_RESET, \
+            load_col, load_str, (load_col != "" ? C_RESET : ""), \
+            cpu_col, cpu_str, (cpu_col != "" ? C_RESET : ""), \
+            mem_col, mem_str, (mem_col != "" ? C_RESET : ""), \
+            disk_col, disk_str, (disk_col != "" ? C_RESET : ""), \
+            up_str
+    }
+    END {
+        printf "\n%d host(s) probed: %d online, %d offline\n", online + offline, online, offline
+    }'
+}
+
+render_results_json() {
+    awk -F '\t' '
+    function esc(s) {
+        gsub(/\\/, "\\\\", s)
+        gsub(/"/, "\\\"", s)
+        gsub(/\t/, "\\t", s)
+        gsub(/\r/, "\\r", s)
+        gsub(/\n/, "\\n", s)
+        return s
+    }
+    BEGIN { print "["; first = 1 }
+    {
+        if (!first) print ","
+        first = 0
+        host = esc($1); target = esc($2); st = $3
+        if (st != "ONLINE") {
+            printf "  {\"host\":\"%s\",\"target\":\"%s\",\"status\":\"OFFLINE\",\"error\":\"%s\"}", host, target, esc($4)
+            next
+        }
+        l1 = $4 + 0; l5 = $5 + 0; l15 = $6 + 0
+        cpus = ($7 + 0 > 0) ? int($7) : 1
+        cpu_json = ($8 == "-" ? "null" : sprintf("%.1f", $8 + 0))
+        load_ratio = l1 / cpus
+        mem_u = int($9); mem_t = int($10)
+        mem_pct = (mem_t > 0) ? (mem_u * 100.0 / mem_t) : 0
+        disk_u = int($11); disk_t = int($12)
+        disk_pct = (disk_t > 0) ? (disk_u * 100.0 / disk_t) : 0
+        up_s = int($13)
+        printf "  {\"host\":\"%s\",\"target\":\"%s\",\"status\":\"ONLINE\",\"load_1m\":%.2f,\"load_5m\":%.2f,\"load_15m\":%.2f,\"cpus\":%d,\"load_ratio\":%.2f,\"cpu_pct\":%s,\"mem_used_mb\":%d,\"mem_total_mb\":%d,\"mem_pct\":%.1f,\"disk_used_kb\":%d,\"disk_total_kb\":%d,\"disk_pct\":%.1f,\"uptime_sec\":%d}", \
+            host, target, l1, l5, l15, cpus, load_ratio, cpu_json, mem_u, mem_t, mem_pct, disk_u, disk_t, disk_pct, up_s
+    }
+    END { print "\n]" }'
+}
+
+# ---------------------------------------------------------------------------
+# CLI subcommands
+# ---------------------------------------------------------------------------
+
+print_usage() {
+    cat <<'EOF'
+usage: curia plugin host-load [check|list] [HOST...] [--json] [--timeout SEC] [--no-color]
+
+Probe remote host load, CPU, memory, root disk, and uptime over SSH.
+
+Commands:
+  check [HOST...]   Probe specified host aliases/targets, or all configured hosts (default)
+  list              List remote hosts configured in $CURIA_HOME/config.json
+
+Options:
+  --json            Output machine-readable JSON
+  -t, --timeout N   SSH connect timeout in seconds (default: 4)
+  --color           Force ANSI color output
+  --no-color        Disable ANSI color output
+  -h, --help        Show this help
+EOF
+}
+
+cmd_list() {
+    json_mode="$1"
+    hosts_data=$(read_configured_hosts)
+    if [ "$json_mode" = "1" ]; then
+        printf '%s\n' "$hosts_data" | awk -F '\t' '
+        function esc(s) { gsub(/\\/, "\\\\", s); gsub(/"/, "\\\"", s); return s }
+        BEGIN { print "["; first = 1 }
+        NF >= 2 {
+            if (!first) print ","
+            first = 0
+            port_json = ($3 != "" && $3 != "-" ? ($3 + 0) : "null")
+            idf_val = ($4 == "-" ? "" : $4)
+            printf "  {\"alias\":\"%s\",\"target\":\"%s\",\"port\":%s,\"identity_file\":\"%s\"}", \
+                esc($1), esc($2), port_json, esc(idf_val)
+        }
+        END { print "\n]" }'
+        return 0
+    fi
+    if [ -z "$hosts_data" ]; then
+        printf 'No hosts configured in %s/config.json\n' "${CURIA_HOME:-$HOME/.curia}"
+        return 0
+    fi
+    printf '%-14s %-28s %-6s %s\n' "ALIAS" "TARGET" "PORT" "IDENTITY_FILE"
+    printf '%s\n' "------------------------------------------------------------------------"
+    printf '%s\n' "$hosts_data" | awk -F '\t' '
+    NF >= 2 {
+        printf "%-14s %-28s %-6s %s\n", $1, $2, ($3 != "" ? $3 : "-"), ($4 != "" ? $4 : "-")
+    }'
+}
+
+run_cli() {
+    subcmd="check"
+    json_mode=0
+    timeout="$DEFAULT_TIMEOUT"
+    color_opt="auto"
+
+    if [ $# -gt 0 ]; then
+        case "$1" in
+            check|list)
+                subcmd="$1"
+                shift
+                ;;
+        esac
+    fi
+
+    # Collect positional host targets into newline-separated list
+    req_hosts=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --json) json_mode=1 ;;
+            --color) color_opt="always" ;;
+            --no-color) color_opt="never" ;;
+            -t|--timeout)
+                shift
+                [ $# -gt 0 ] || { printf 'host-load: --timeout requires a value\n' >&2; return 2; }
+                timeout="$1"
+                ;;
+            --timeout=*)
+                timeout="${1#--timeout=}"
+                ;;
+            -h|--help)
+                print_usage
+                return 0
+                ;;
+            --)
+                shift
+                while [ $# -gt 0 ]; do
+                    req_hosts="${req_hosts}${req_hosts:+
+}$1"
+                    shift
+                done
+                break
+                ;;
+            -*)
+                printf 'host-load: unknown option: %s\n' "$1" >&2
+                return 2
+                ;;
+            *)
+                req_hosts="${req_hosts}${req_hosts:+
+}$1"
+                ;;
+        esac
+        shift
+    done
+
+    case "$timeout" in
+        ''|*[!0-9]*)
+            printf 'host-load: invalid timeout: %s\n' "$timeout" >&2
+            return 2
+            ;;
+    esac
+    [ "$timeout" -ge 1 ] && [ "$timeout" -le 30 ] || {
+        printf 'host-load: timeout must be between 1 and 30 seconds\n' >&2
+        return 2
+    }
+
+    if [ "$subcmd" = "list" ]; then
+        cmd_list "$json_mode"
+        return 0
+    fi
+
+    use_color=0
+    if [ "$color_opt" = "always" ]; then
+        use_color=1
+    elif [ "$color_opt" = "auto" ] && [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+        use_color=1
+    fi
+
+    cfg_hosts=$(read_configured_hosts)
+    plan=""
+
+    if [ -n "$req_hosts" ]; then
+        # Resolve each requested host against config.json["hosts"]; fall back to raw SSH target.
+        plan=$(printf '%s\n' "$req_hosts" | awk -F '\t' -v cfg="$cfg_hosts" '
+        BEGIN {
+            n = split(cfg, lines, "\n")
+            for (i = 1; i <= n; i++) {
+                if (lines[i] == "") continue
+                split(lines[i], f, "\t")
+                map[f[1]] = lines[i]
+            }
+        }
+        $0 != "" {
+            if ($0 in map) print map[$0]
+            else printf "%s\t%s\t-\t-\n", $0, $0
+        }')
+    else
+        plan="$cfg_hosts"
+    fi
+
+    if [ -z "$plan" ]; then
+        if [ "$json_mode" = "1" ]; then
+            printf '[]\n'
+        else
+            printf 'No hosts configured in %s/config.json.\n' "${CURIA_HOME:-$HOME/.curia}"
+            printf 'Pass host aliases/targets directly (e.g. `curia plugin host-load dev-box`) or add "hosts" to config.json.\n'
+        fi
+        return 0
+    fi
+
+    tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/curia-host-load.XXXXXX")
+    trap 'rm -rf "$tmp_dir"' EXIT INT TERM
+
+    idx=0
+    plan_file="$tmp_dir/plan"
+    printf '%s\n' "$plan" > "$plan_file"
+
+    while IFS="$(printf '\t')" read -r alias target port idf; do
+        [ -n "$alias" ] || continue
+        idx=$((idx + 1))
+        probe_one_host "$tmp_dir/res.$idx" "$alias" "$target" "$port" "$idf" "$timeout" &
+    done < "$plan_file"
+
+    wait
+
+    all_file="$tmp_dir/all"
+    : > "$all_file"
+    i=1
+    while [ "$i" -le "$idx" ]; do
+        [ -f "$tmp_dir/res.$i" ] && cat "$tmp_dir/res.$i" >> "$all_file"
+        i=$((i + 1))
+    done
+
+    if [ "$json_mode" = "1" ]; then
+        render_results_json < "$all_file"
+    else
+        render_results_table "$use_color" < "$all_file"
+    fi
+
+    rm -rf "$tmp_dir"
+    trap - EXIT INT TERM
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# curia.plugin.stdio.v1 JSON-over-stdio RPC handler
+# ---------------------------------------------------------------------------
+
+manifest_json() {
+    cat <<EOF
+{"name":"$PLUGIN_NAME","version":"$PLUGIN_VERSION","protocol":"$PROTOCOL_ID","description":"Probe remote host load, CPU, memory, disk, and uptime over SSH","hooks":[],"commands":[{"name":"check","summary":"Probe configured or specified remote hosts (default)","cli_mode":"passthrough"},{"name":"list","summary":"List remote hosts configured in \$CURIA_HOME/config.json","cli_mode":"passthrough"}],"permissions":["network","fs:config"],"timeout_overrides":{"command_exec_ms":30000}}
+EOF
+}
+
+run_stdio_v1() {
+    IFS= read -r req_line || exit 0
+    [ -n "$req_line" ] || exit 0
+
+    tmp_rpc=$(mktemp -d "${TMPDIR:-/tmp}/curia-host-load-rpc.XXXXXX")
+    trap 'rm -rf "$tmp_rpc"' EXIT INT TERM
+
+    printf '%s' "$req_line" | awk "$AWK_JSON_LIB"'
+    BEGIN { RS = "\0" }
+    {
+        j_parse($0)
+        print J["id"]
+        print J["method"]
+        print J["params" SUBSEP "subcommand"]
+        n = JLEN["params" SUBSEP "argv"] + 0
+        for (i = 0; i < n; i++) {
+            print J["params" SUBSEP "argv" SUBSEP i]
+        }
+    }' > "$tmp_rpc/parsed"
+
+    req_id=$(sed -n '1p' "$tmp_rpc/parsed")
+    req_method=$(sed -n '2p' "$tmp_rpc/parsed")
+    req_subcmd=$(sed -n '3p' "$tmp_rpc/parsed")
+    esc_id=$(json_escape_str "${req_id:-1}")
+
+    case "$req_method" in
+        plugin.describe)
+            printf '{"v":1,"id":"%s","ok":true,"result":%s}\n' "$esc_id" "$(manifest_json)"
+            ;;
+        command.exec)
+            set --
+            if [ -n "$req_subcmd" ]; then
+                set -- "$req_subcmd"
+            fi
+            # Read remaining lines (argv elements) starting at line 4
+            sed -n '4,$p' "$tmp_rpc/parsed" > "$tmp_rpc/argv"
+            while IFS= read -r arg; do
+                set -- "$@" "$arg"
+            done < "$tmp_rpc/argv"
+
+            rc=0
+            run_cli "$@" >"$tmp_rpc/stdout" 2>"$tmp_rpc/stderr" || rc=$?
+            esc_out=$(json_escape < "$tmp_rpc/stdout")
+            esc_err=$(json_escape < "$tmp_rpc/stderr")
+            printf '{"v":1,"id":"%s","ok":true,"result":{"exit_code":%d,"stdout":"%s","stderr":"%s"}}\n' \
+                "$esc_id" "$rc" "$esc_out" "$esc_err"
+            ;;
+        *)
+            esc_msg=$(json_escape_str "unsupported method: $req_method")
+            printf '{"v":1,"id":"%s","ok":false,"error":{"code":"INVALID_ARGS","message":"%s"}}\n' \
+                "$esc_id" "$esc_msg"
+            ;;
+    esac
+
+    rm -rf "$tmp_rpc"
+    trap - EXIT INT TERM
+}
+
+# ---------------------------------------------------------------------------
+# Entrypoint dispatch
+# ---------------------------------------------------------------------------
+
+case "${1:-}" in
+    --curia-plugin-stdio=v1)
+        run_stdio_v1
+        ;;
+    --curia-cli)
+        shift
+        run_cli "$@"
+        ;;
+    *)
+        run_cli "$@"
+        ;;
+esac

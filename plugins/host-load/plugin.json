@@ -1,0 +1,26 @@
+{
+  "name": "host-load",
+  "version": "1.0.0",
+  "protocol": "curia.plugin.stdio.v1",
+  "description": "Probe remote host load, CPU, memory, disk, and uptime over SSH",
+  "hooks": [],
+  "commands": [
+    {
+      "name": "check",
+      "summary": "Probe configured or specified remote hosts (default)",
+      "cli_mode": "passthrough"
+    },
+    {
+      "name": "list",
+      "summary": "List remote hosts configured in $CURIA_HOME/config.json",
+      "cli_mode": "passthrough"
+    }
+  ],
+  "permissions": [
+    "network",
+    "fs:config"
+  ],
+  "timeout_overrides": {
+    "command_exec_ms": 30000
+  }
+}
