@@ -10,7 +10,7 @@ It also serves as the **canonical 5-minute starter template** for writing your o
 - **Reads `$CURIA_HOME/config.json` automatically**: probes all hosts under `"hosts"` by default, supporting `target`, `port`, and `identity_file`.
 - **Concurrent & non-blocking**: probes all hosts in parallel with `BatchMode=yes` and short `ConnectTimeout=4`; offline hosts are reported gracefully as `OFFLINE` without hanging.
 - **Zero remote dependencies**: executes a single read-only POSIX shell probe over SSH (works on Linux and macOS/BSD).
-- **Human & machine output**: colorized aligned table in terminals, plus `--json` for scripts and automation.
+- **Human, machine & Workbench UI output**: colorized aligned table in terminals, `--json` for scripts, and declarative `--widget-json` mounted directly in Curia Workbench (`sidebar` card + `statusbar` pill).
 
 ## Install
 
@@ -66,6 +66,9 @@ curia plugin host-load check dev-box build-01
 curia plugin host-load --json
 curia plugin host-load check dev-box --json
 
+# Declarative Workbench UI widget payload (used automatically by Curia Workbench)
+curia plugin host-load check --widget-json
+
 # Custom SSH connect timeout (seconds)
 curia plugin host-load --timeout 6
 
@@ -103,5 +106,8 @@ dev-box        ONLINE   0.18 0.22 0.19    4c 5.0%      3.1G/16.0G (19%)   22G/10
 3. **CLI commands**:
    - **Passthrough mode** (`"cli_mode": "passthrough"`): Curia runs `plugin --curia-cli <subcommand> <args...>` with inherited `stdin`/`stdout`/`stderr`.
    - **RPC mode** (fallback, e.g. `curia plugin <name>` with no subcommand): Curia invokes `method: "command.exec"` over stdio and prints `result.stdout`/`result.stderr`.
-4. **Security boundary**:
+4. **Declarative Workbench UI widgets (`widgets`)**:
+   - Plugins can declare safe, zero-JS Workbench UI widgets in `plugin.describe` and `plugin.json` (`slots`: `["sidebar", "statusbar"]`, `command`, `args`, `refresh_seconds`, `timeout_ms`).
+   - Curia Daemon caches and deduplicates refreshes on demand (only when a Workbench client is active) and renders the returned declarative JSON safely as React cards and statusbar pills.
+5. **Security boundary**:
    - Curia strips secrets (`daemon.token`, `CURIA_BRIDGE_TOKEN`, etc.) before spawning plugins and only passes `HOME`, `PATH`, `TMPDIR`, `LANG`, `LC_*`, `CURIA_HOME`, `CURIA_LANG`, `CURIA_PLUGIN_NAME`, `CURIA_PLUGIN_PROTOCOL`.
