@@ -6,7 +6,7 @@
 set -eu
 
 PLUGIN_NAME="host-load"
-PLUGIN_VERSION="1.0.0"
+PLUGIN_VERSION="1.1.0"
 PROTOCOL_ID="curia.plugin.stdio.v1"
 SSH_BIN="${CURIA_HOST_LOAD_SSH_BIN:-ssh}"
 DEFAULT_TIMEOUT=4
@@ -427,13 +427,161 @@ render_results_json() {
     END { print "\n]" }'
 }
 
+render_results_widget_json() {
+    awk -F '\t' '
+    function esc(s) {
+        gsub(/\\/, "\\\\", s)
+        gsub(/"/, "\\\"", s)
+        gsub(/\t/, "\\t", s)
+        gsub(/\r/, "\\r", s)
+        gsub(/\n/, "\\n", s)
+        return s
+    }
+    function fmt_uptime(sec,    d, h, m) {
+        if (sec <= 0) return ""
+        d = int(sec / 86400)
+        h = int((sec % 86400) / 3600)
+        m = int((sec % 3600) / 60)
+        if (d > 0) return sprintf("up %dd %dh", d, h)
+        if (h > 0) return sprintf("up %dh %dm", h, m)
+        return sprintf("up %dm", m)
+    }
+    function fmt_gib(mb) {
+        if (mb >= 1024) return sprintf("%.1fG", mb / 1024.0)
+        return sprintf("%dM", mb)
+    }
+    function fmt_disk_gib(kb) {
+        if (kb >= 1048576) return sprintf("%.0fG", kb / 1048576.0)
+        return sprintf("%.0fM", kb / 1024.0)
+    }
+    function sev_rank(st) {
+        if (st == "error") return 3
+        if (st == "warn") return 2
+        if (st == "ok") return 1
+        return 0
+    }
+    function worst_st(a, b) {
+        return (sev_rank(b) > sev_rank(a)) ? b : a
+    }
+    BEGIN {
+        total = 0; online = 0; offline = 0
+        any_err = 0; any_warn = 0
+        sb_parts = 0; sb_text = ""; tooltip = ""
+    }
+    {
+        host = $1; st = $3
+        total++
+        if (st != "ONLINE") {
+            offline++
+            err_msg = $4
+            items[total] = sprintf("{\"id\":\"%s\",\"title\":\"%s\",\"status\":\"offline\",\"badge\":\"OFFLINE\",\"error\":\"%s\"}", \
+                esc(host), esc(host), esc(err_msg))
+            tip_entry = sprintf("%s: OFFLINE", host)
+            tooltip = (tooltip == "" ? tip_entry : tooltip " · " tip_entry)
+            next
+        }
+        online++
+        l1 = $4 + 0; l5 = $5 + 0; l15 = $6 + 0
+        cpus = ($7 + 0 > 0) ? int($7) : 1
+        cpu_raw = $8
+        mem_u = int($9); mem_t = int($10)
+        disk_u = int($11); disk_t = int($12)
+        up_s = int($13)
+
+        load_ratio = l1 / cpus
+        load_st = (load_ratio >= 1.0) ? "error" : ((load_ratio >= 0.7) ? "warn" : "ok")
+
+        if (cpu_raw != "-") {
+            cpu_val = cpu_raw + 0
+            cpu_st = (cpu_val >= 85) ? "error" : ((cpu_val >= 65) ? "warn" : "ok")
+            cpu_metric = sprintf("{\"label\":\"CPU\",\"value\":\"%dc %.1f%%\",\"percent\":%.1f,\"status\":\"%s\"}", \
+                cpus, cpu_val, cpu_val, cpu_st)
+            cpu_short = sprintf("%.1f%%", cpu_val)
+        } else {
+            cpu_st = load_st
+            cpu_metric = sprintf("{\"label\":\"CPU\",\"value\":\"%dc (load %.0f%%)\",\"status\":\"%s\"}", \
+                cpus, load_ratio * 100.0, cpu_st)
+            cpu_short = sprintf("L%.2f", l1)
+        }
+
+        mem_st = "ok"
+        mem_short = ""
+        mem_metric = ""
+        if (mem_t > 0) {
+            mem_pct = mem_u * 100.0 / mem_t
+            mem_st = (mem_pct >= 90) ? "error" : ((mem_pct >= 75) ? "warn" : "ok")
+            mem_metric = sprintf("{\"label\":\"Mem\",\"value\":\"%s / %s (%.0f%%)\",\"percent\":%.1f,\"status\":\"%s\"}", \
+                fmt_gib(mem_u), fmt_gib(mem_t), mem_pct, mem_pct, mem_st)
+            mem_short = sprintf("%.0f%%", mem_pct)
+        }
+
+        disk_st = "ok"
+        disk_metric = ""
+        if (disk_t > 0) {
+            disk_pct = disk_u * 100.0 / disk_t
+            disk_st = (disk_pct >= 90) ? "error" : ((disk_pct >= 80) ? "warn" : "ok")
+            disk_metric = sprintf("{\"label\":\"Disk\",\"value\":\"%s / %s (%.0f%%)\",\"percent\":%.1f,\"status\":\"%s\"}", \
+                fmt_disk_gib(disk_u), fmt_disk_gib(disk_t), disk_pct, disk_pct, disk_st)
+        }
+
+        item_st = worst_st(load_st, worst_st(cpu_st, worst_st(mem_st, disk_st)))
+        if (item_st == "error") any_err = 1
+        else if (item_st == "warn") any_warn = 1
+
+        load_metric = sprintf("{\"label\":\"Load\",\"value\":\"%.2f / %.2f / %.2f\",\"status\":\"%s\"}", \
+            l1, l5, l15, load_st)
+        metrics_json = load_metric "," cpu_metric
+        if (mem_metric != "") metrics_json = metrics_json "," mem_metric
+        if (disk_metric != "") metrics_json = metrics_json "," disk_metric
+
+        up_str = fmt_uptime(up_s)
+        sub_json = (up_str != "" ? sprintf(",\"subtitle\":\"%s\"", esc(up_str)) : "")
+        items[total] = sprintf("{\"id\":\"%s\",\"title\":\"%s\"%s,\"status\":\"%s\",\"badge\":\"ONLINE\",\"metrics\":[%s]}", \
+            esc(host), esc(host), sub_json, item_st, metrics_json)
+
+        sb_item = (mem_short != "" ? sprintf("%s %s · %s", host, cpu_short, mem_short) : sprintf("%s %s", host, cpu_short))
+        if (sb_parts < 2) {
+            sb_text = (sb_text == "" ? sb_item : sb_text " | " sb_item)
+        }
+        sb_parts++
+
+        tip_entry = sprintf("%s: CPU %s%s", host, cpu_short, (mem_short != "" ? ", Mem " mem_short : ""))
+        tooltip = (tooltip == "" ? tip_entry : tooltip " · " tip_entry)
+    }
+    END {
+        if (total == 0) {
+            printf "{\"title\":\"Remote Hosts\",\"subtitle\":\"0 hosts\",\"status\":\"info\",\"badge\":\"0 hosts\",\"summary\":\"no hosts\",\"statusbar\":{\"text\":\"no hosts\",\"status\":\"info\",\"tooltip\":\"No remote hosts configured in ~/.curia/config.json\"},\"items\":[],\"empty_text\":\"No remote hosts configured in ~/.curia/config.json\"}\n"
+            exit 0
+        }
+        badge = sprintf("%d/%d online", online, total)
+        if (online == 0) {
+            overall_st = "offline"
+            sb_text = sprintf("hosts offline (0/%d)", total)
+        } else {
+            if (any_err) overall_st = "error"
+            else if (any_warn || offline > 0) overall_st = "warn"
+            else overall_st = "ok"
+            if (sb_parts > 2) {
+                sb_text = sprintf("%s +%d", sb_text, sb_parts - 2)
+            }
+        }
+        printf "{\"title\":\"Remote Hosts\",\"subtitle\":\"%s\",\"status\":\"%s\",\"badge\":\"%s\",\"summary\":\"%s\",\"statusbar\":{\"text\":\"%s\",\"status\":\"%s\",\"tooltip\":\"%s\"},\"items\":[", \
+            esc(badge), overall_st, esc(badge), esc(sb_text), esc(sb_text), overall_st, esc(tooltip)
+        for (i = 1; i <= total; i++) {
+            if (i > 1) printf ","
+            printf "%s", items[i]
+        }
+        printf "],\"empty_text\":\"No remote hosts configured in ~/.curia/config.json\"}\n"
+    }'
+}
+
 # ---------------------------------------------------------------------------
 # CLI subcommands
 # ---------------------------------------------------------------------------
 
 print_usage() {
     cat <<'EOF'
-usage: curia plugin host-load [check|list] [HOST...] [--json] [--timeout SEC] [--no-color]
+usage: curia plugin host-load [check|list] [HOST...] [--json|--widget-json] [--timeout SEC] [--no-color]
 
 Probe remote host load, CPU, memory, root disk, and uptime over SSH.
 
@@ -442,7 +590,8 @@ Commands:
   list              List remote hosts configured in $CURIA_HOME/config.json
 
 Options:
-  --json            Output machine-readable JSON
+  --json            Output machine-readable JSON array
+  --widget-json     Output declarative Curia Workbench widget JSON (curia.plugin.stdio.v1 §4.4)
   -t, --timeout N   SSH connect timeout in seconds (default: 4)
   --color           Force ANSI color output
   --no-color        Disable ANSI color output
@@ -483,6 +632,7 @@ cmd_list() {
 run_cli() {
     subcmd="check"
     json_mode=0
+    widget_json_mode=0
     timeout="$DEFAULT_TIMEOUT"
     color_opt="auto"
 
@@ -500,6 +650,7 @@ run_cli() {
     while [ $# -gt 0 ]; do
         case "$1" in
             --json) json_mode=1 ;;
+            --widget-json) widget_json_mode=1 ;;
             --color) color_opt="always" ;;
             --no-color) color_opt="never" ;;
             -t|--timeout)
@@ -581,7 +732,9 @@ run_cli() {
     fi
 
     if [ -z "$plan" ]; then
-        if [ "$json_mode" = "1" ]; then
+        if [ "$widget_json_mode" = "1" ]; then
+            render_results_widget_json < /dev/null
+        elif [ "$json_mode" = "1" ]; then
             printf '[]\n'
         else
             printf 'No hosts configured in %s/config.json.\n' "${CURIA_HOME:-$HOME/.curia}"
@@ -613,7 +766,9 @@ run_cli() {
         i=$((i + 1))
     done
 
-    if [ "$json_mode" = "1" ]; then
+    if [ "$widget_json_mode" = "1" ]; then
+        render_results_widget_json < "$all_file"
+    elif [ "$json_mode" = "1" ]; then
         render_results_json < "$all_file"
     else
         render_results_table "$use_color" < "$all_file"
@@ -630,7 +785,7 @@ run_cli() {
 
 manifest_json() {
     cat <<EOF
-{"name":"$PLUGIN_NAME","version":"$PLUGIN_VERSION","protocol":"$PROTOCOL_ID","description":"Probe remote host load, CPU, memory, disk, and uptime over SSH","hooks":[],"commands":[{"name":"check","summary":"Probe configured or specified remote hosts (default)","cli_mode":"passthrough"},{"name":"list","summary":"List remote hosts configured in \$CURIA_HOME/config.json","cli_mode":"passthrough"}],"permissions":["network","fs:config"],"timeout_overrides":{"command_exec_ms":30000}}
+{"name":"$PLUGIN_NAME","version":"$PLUGIN_VERSION","protocol":"$PROTOCOL_ID","description":"Probe remote host load, CPU, memory, disk, and uptime over SSH","hooks":[],"commands":[{"name":"check","summary":"Probe configured or specified remote hosts (default)","cli_mode":"passthrough"},{"name":"list","summary":"List remote hosts configured in \$CURIA_HOME/config.json","cli_mode":"passthrough"}],"widgets":[{"id":"remote-hosts","title":"Remote Hosts","slots":["sidebar","statusbar"],"command":"check","args":["--widget-json"],"refresh_seconds":60,"timeout_ms":10000}],"permissions":["network","fs:config"],"timeout_overrides":{"command_exec_ms":30000}}
 EOF
 }
 

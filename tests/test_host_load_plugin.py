@@ -101,6 +101,18 @@ class TestHostLoadPlugin(unittest.TestCase):
         self.assertEqual(resp["result"], static_manifest)
         self.assertEqual(resp["result"]["protocol"], "curia.plugin.stdio.v1")
         self.assertEqual(resp["result"]["name"], "host-load")
+        self.assertEqual(resp["result"]["version"], "1.1.0")
+        widgets = resp["result"].get("widgets")
+        self.assertIsInstance(widgets, list)
+        self.assertEqual(len(widgets), 1)
+        w = widgets[0]
+        self.assertEqual(w["id"], "remote-hosts")
+        self.assertEqual(w["title"], "Remote Hosts")
+        self.assertEqual(w["slots"], ["sidebar", "statusbar"])
+        self.assertEqual(w["command"], "check")
+        self.assertEqual(w["args"], ["--widget-json"])
+        self.assertGreaterEqual(w["refresh_seconds"], 15)
+        self.assertGreaterEqual(w["timeout_ms"], 1000)
 
     def test_stdio_unsupported_method_returns_structured_error(self):
         req = json.dumps({
@@ -257,6 +269,103 @@ class TestHostLoadPlugin(unittest.TestCase):
             self.assertEqual([h["alias"] for h in listed], ["build-01", "dev-box", "down-node", "simple"])
             self.assertEqual(listed[0]["port"], 2222)
             self.assertIsNone(listed[1]["port"])
+
+    def test_widget_json_declarative_payload_rpc_and_cli(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            curia_home = root / "curia"
+            mock_ssh = self._make_mock_ssh(root)
+
+            self._write_config(curia_home, {
+                "hosts": {
+                    "dev-box": {"target": "dev@dev-box.example.com"},
+                    "build-01": {"target": "ci@build-01.example.com", "port": 2222},
+                    "simple": "simple.example.com",
+                    "down-node": {"target": "ops@down.example.com"},
+                }
+            })
+
+            env = os.environ.copy()
+            env["CURIA_HOME"] = str(curia_home)
+            env["HOME"] = str(root)
+            env["CURIA_HOST_LOAD_SSH_BIN"] = str(mock_ssh)
+
+            # Execute via command.exec RPC exactly as Curia Daemon RenderWidget invokes it
+            rpc_req = json.dumps({
+                "v": 1,
+                "id": "widget-1",
+                "method": "command.exec",
+                "params": {"subcommand": "check", "argv": ["--widget-json"]},
+            }) + "\n"
+            proc = subprocess.run(
+                [str(PLUGIN_EXEC), "--curia-plugin-stdio=v1"],
+                input=rpc_req,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            rpc_resp = json.loads(proc.stdout.strip())
+            self.assertTrue(rpc_resp["ok"])
+            self.assertEqual(rpc_resp["result"]["exit_code"], 0)
+            widget = json.loads(rpc_resp["result"]["stdout"])
+
+            self.assertEqual(widget["title"], "Remote Hosts")
+            self.assertEqual(widget["badge"], "3/4 online")
+            # build-01 has load_ratio=1.2 & cpu=92.4% -> overall status "error"
+            self.assertEqual(widget["status"], "error")
+            self.assertIn("build-01", widget["summary"])
+            self.assertIn("dev-box", widget["summary"])
+            self.assertIn("+1", widget["summary"])
+            self.assertEqual(widget["statusbar"]["text"], widget["summary"])
+            self.assertEqual(widget["statusbar"]["status"], "error")
+            self.assertIn("down-node: OFFLINE", widget["statusbar"]["tooltip"])
+
+            items = {it["id"]: it for it in widget["items"]}
+            self.assertEqual(list(items.keys()), ["build-01", "dev-box", "down-node", "simple"])
+
+            dev_item = items["dev-box"]
+            self.assertEqual(dev_item["status"], "ok")
+            self.assertEqual(dev_item["badge"], "ONLINE")
+            self.assertEqual(dev_item["subtitle"], "up 7d 12h")
+            metrics_by_label = {m["label"]: m for m in dev_item["metrics"]}
+            self.assertAlmostEqual(metrics_by_label["CPU"]["percent"], 12.5)
+            self.assertAlmostEqual(metrics_by_label["Mem"]["percent"], 25.0)
+            self.assertAlmostEqual(metrics_by_label["Disk"]["percent"], 25.0)
+            self.assertEqual(metrics_by_label["Load"]["value"], "0.35 / 0.28 / 0.21")
+
+            self.assertEqual(items["build-01"]["status"], "error")
+            self.assertEqual(items["down-node"]["status"], "offline")
+            self.assertEqual(items["down-node"]["badge"], "OFFLINE")
+            self.assertIn("Connection timed out", items["down-node"]["error"])
+
+            # Empty config returns clean info widget
+            self._write_config(curia_home, {})
+            empty_proc = subprocess.run(
+                [str(PLUGIN_EXEC), "--curia-cli", "check", "--widget-json"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            empty_widget = json.loads(empty_proc.stdout)
+            self.assertEqual(empty_widget["status"], "info")
+            self.assertEqual(empty_widget["items"], [])
+            self.assertIn("No remote hosts configured", empty_widget["empty_text"])
+
+            # All offline hosts return status "offline"
+            self._write_config(curia_home, {"hosts": {"down-node": "ops@down.example.com"}})
+            off_proc = subprocess.run(
+                [str(PLUGIN_EXEC), "--curia-cli", "check", "--widget-json"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            off_widget = json.loads(off_proc.stdout)
+            self.assertEqual(off_widget["status"], "offline")
+            self.assertEqual(off_widget["badge"], "0/1 online")
+            self.assertEqual(off_widget["statusbar"]["text"], "hosts offline (0/1)")
 
     def test_empty_config_and_invalid_target_safety(self):
         with tempfile.TemporaryDirectory() as td:
